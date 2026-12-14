@@ -8,6 +8,30 @@
 
 ---
 
+## 1.6.5 — 2026-12-14：适配 DSH 0.3.0-rc.1
+
+DSH 升到 0.3.0-rc.1 之后本包被整套拒载：`engines.dsh: >=0.2.1-rc.5 <0.3.0-0` 不含 0.3.x，
+界面上表现为「装了这个插件，一个工具也没有」——挂载行根本没进组合，所以连报错都看不到。
+这是声明过期，不是代码坏了。
+
+改声明之前先逐项核对了本包真正用到的宿主面，0.3.0-rc.1 全都还在：
+
+- `ctx.tools.register(ToolDefinition)`，以及 `parameters` / `output.schema` / `output.render` /
+  `presentationMeta?` 这套定义形状（宿主支持的 JSON Schema 子集正好是
+  type / oneOf / properties / required / additionalProperties / items / enum / const + 注解，
+  与本包工具表一致）；
+- `webServer.register({ kind: 'exact', path, handler })` 精确路由（作品库那 10 个端点用它）；
+- 客户端 `window.__ModuleLoader__.load({ id, factory })` 注册方式；
+- `ctx.slots.inject` / `ctx.slots.register`，以及 `settings.section`、`sidebar.panellist`、
+  `tool.call.toolview`、`shell.overlay`、`conversation.session.header.actions` 这些槽位键。
+
+因为以上都成立，本次只改声明与版本号，一行运行代码没动。
+
+- `engines.dsh` 改为 `^0.3.0-rc.1`。
+- 回归（0.3.0-rc.1 实测）：激活回执 `apply pid=… blocks=comfyui,launcher,qwenPaint`、
+  `tools audit: 14/14 present`；作品库端点 10 个全部注册；设置页 `comfy-suite` 段在
+  `settings.section` 里 active；`npm test` 全绿（含 `client.js` 与 `_parts` 逐字节一致检查）。
+
 ## 1.6.4 — 2026-11-25：工具说明书跟着配置走，默认配置跟着模型走
 
 主线是 2026-11-24 把主模型换成完整版 int8 之后留下的一批「说明书比系统旧」的问题 ——
