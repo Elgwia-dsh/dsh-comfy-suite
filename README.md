@@ -274,6 +274,35 @@ qwenPaint:
 
 ---
 
+## 内存守护
+
+视频任务会把系统内存吃满，整机卡死/黑屏，事后看起来像「又崩溃了」。本插件从 1.7.0 起带一个
+守护进程内模块（`lib/guard.js`），跟 ComfyUI 队列走，不跟客户端走：
+
+- **判据**：只有「队列里有任务在跑」时才看系统内存。低于软水位（默认 1.2 GB）**且相比任务开始时
+  确实又掉下去 ≥400 MB** 才动手；低于硬水位（默认 0.6 GB）无条件动手。生成中显存掉到几百 MB 是正常的，
+  所以**不按显存判**——按显存判会把每条视频都砍掉。
+- **动作**：只对那一条 prompt 发 `/interrupt`，并写一行 `guard.log`。**不重启 ComfyUI，不重跑任何任务**
+  （中止就是中止）。
+- **熔断**：10 分钟内砍了 3 条不同任务就停手 30 分钟，并在日志里明说「水位可能配得太高」。
+- **端点发布**：每一拍把生效地址与队列/内存状态写进 `data/dsh-comfy-suite/endpoint.json`
+  （`baseUrl`、`online`、`queue`、`memory`、`guard`）。换端口（8188 → 18088 那种）后，
+  MCP / 脚本读这个文件即可，不必各自硬编码。
+
+可调参数在 `data/dsh-comfy-suite/guard.json`（首次启动自动生成，**改动在下次加载后生效**）：
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 只关「砍任务」；`endpoint.json` 照写 |
+| `pollMs` | `5000` | 采样间隔 |
+| `softFloorGb` / `dropMb` | `1.2` / `400` | 软水位 + 相对任务起点的下跌量 |
+| `hardFloorGb` | `0.6` | 无条件砍的水位 |
+| `cooldownMs` | `120000` | 同一条 prompt 的两次砍之间至少隔这么久 |
+| `maxInterrupts` / `breakerWindowMs` / `breakerPauseMs` | `3` / `10min` / `30min` | 熔断 |
+
+回执与证据：`data/dsh-comfy-suite/guard.log`（起停、任务起止、每次砍与熔断）。
+回归测试：`node test-guard.mjs`（判据矩阵 + 假 ComfyUI 全链路，离线）。
+
 ## 结构
 
 ```

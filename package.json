@@ -1,6 +1,6 @@
 {
   "name": "dsh-comfy-suite",
-  "version": "1.6.5",
+  "version": "1.7.0",
   "type": "module",
   "description": "ComfyUI 一站式套件：工作流库（图工作流提取 / 加载区 / 技能包）+ 本地出图修图（draw / inpaint / outpaint / character / upscale，采样档位可配：原生 25 步 / turbo 9 步）+ 服务启停 + 作品库/风格库/提示词衣柜，14 个工具一个设置页；面板标题栏带实时进度条（WebSocket 驱动：正在生成 / 步数 / ETA / 队列深度）。",
   "keywords": [
@@ -27,14 +27,15 @@
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
-    "test:host": "node test-host.mjs",
+  "test:host": "node test-host.mjs",
+  "test:guard": "node test-guard.mjs",
     "test:client": "node test-client.mjs",
     "test:gallery": "node test-gallery.mjs",
     "test:routes": "node test-routes.mjs",
     "test:launch": "node test-launch.mjs",
     "test:sampling": "node test-sampling.mjs",
     "test:outpaint": "node test-outpaint.mjs",
-    "test": "node test-host.mjs && node test-gallery.mjs && node test-wardrobe.mjs && node test-sampling.mjs && node test-outpaint.mjs && node test-library.mjs && node test-inpaint.mjs && node test-upstream.mjs && node test-fixes.mjs && node test-comfyui.mjs && node test-routes.mjs && node test-client.mjs && node test-launch.mjs && node scripts/build-client.mjs --check",
+  "test": "node test-host.mjs && node test-guard.mjs && node test-gallery.mjs && node test-wardrobe.mjs && node test-sampling.mjs && node test-outpaint.mjs && node test-library.mjs && node test-inpaint.mjs && node test-upstream.mjs && node test-fixes.mjs && node test-comfyui.mjs && node test-routes.mjs && node test-client.mjs && node test-launch.mjs && node scripts/build-client.mjs --check",
     "test:wardrobe": "node test-wardrobe.mjs",
     "test:library": "node test-library.mjs",
     "test:inpaint": "node test-inpaint.mjs",
