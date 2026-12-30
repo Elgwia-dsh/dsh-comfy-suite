@@ -48,15 +48,15 @@
       },
       "versions": [
         {
-          "version": "1.7.0",
-          "publishTimestamp": 1797237039,
+          "version": "1.7.1",
+          "publishTimestamp": 1798633648,
           "source": {
             "type": "git",
             "url": "https://github.com/Elgwia-dsh/dsh-comfy-suite",
-            "commit": "2a111eaa7013ce92c2d8bc93267e6cf16a85a9c7"
+            "commit": "53def21fbed98255f235af519f3b3ef702486137"
           },
           "engines": {
-            "dsh": "^0.3.0-rc.1"
+            "dsh": "^0.4.0-alpha.1"
           }
         }
       ]
