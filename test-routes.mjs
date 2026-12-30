@@ -25,6 +25,7 @@ await mkdir(join(workflowDir, 'portrait'), { recursive: true });
 process.env.DSH_HOME = home;
 
 const suite = await import(new URL('./lib/index.js', import.meta.url));
+const { resolveOutputDirs, deleteOutputFile } = await import(new URL('./vendor/comfyui/lib/routes.js', import.meta.url));
 
 /* ---------------------------------------------------------- 测试用图片 ---- */
 
@@ -57,6 +58,7 @@ await writeFile(join(outDir, '.qwen-paint-memory.jsonl'), [
 /* ------------------------------------------------------------ 假宿主 ---- */
 
 const handlers = new Map();
+const routes = new Map();
 const tools = new Map();
 
 function makeCtx(label) {
@@ -66,9 +68,14 @@ function makeCtx(label) {
             if (name === 'settings') return { writable: true, configure() { return () => { }; }, async update() { } };
             if (name === 'webServer') {
                 return {
-                    register({ path, handler }) {
-                        handlers.set(path, handler);
-                        return () => handlers.delete(path);
+                    register(route) {
+                        routes.set(`${route.kind}:${route.path}`, route);
+                        // exact routes win over a prefix sharing the same path.
+                        if (route.kind === 'exact' || !handlers.has(route.path)) handlers.set(route.path, route.handler);
+                        return () => {
+                            routes.delete(`${route.kind}:${route.path}`);
+                            handlers.delete(route.path);
+                        };
                     },
                 };
             }
@@ -109,14 +116,24 @@ suite.apply(makeCtx('suite'), {
 await new Promise((resolve) => setTimeout(resolve, 1200));
 assert.ok(handlers.has('/api/comfy-suite/gallery'), 'gallery route was not registered');
 assert.ok(tools.has('image_presets'), 'presets tool was not registered');
+assert.ok(routes.size >= 8, 'plugin routes were not all registered');
+const unprotected = [...routes.values()].filter((route) => route.auth !== 'required');
+assert.deepEqual(unprotected.map((route) => route.path), [], 'every plugin route must declare auth: required for DSH 0.4.1 webServer');
+console.log('ok - every plugin route is registered with auth: required (DSH 0.4.1 webServer admission)');
 
 /** 一个够用的 IncomingMessage：method/url/headers + 可选的 JSON 正文。 */
-function makeRequest({ method = 'GET', url = '/', headers = {}, body } = {}) {
-    const payload = body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')];
+function makeRequest({ method = 'GET', url = '/', headers = {}, body, rawBody } = {}) {
+    const payload = rawBody !== undefined
+        ? [Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody)]
+        : body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')];
     return {
         method,
         url,
         headers: { host: '127.0.0.1:10157', origin: 'http://127.0.0.1:10157', ...headers },
+        destroyed: false,
+        destroy() {
+            this.destroyed = true;
+        },
         async *[Symbol.asyncIterator]() {
             for (const chunk of payload) yield chunk;
         },
@@ -153,7 +170,9 @@ async function invoke(path, options) {
     const handler = handlers.get(path.split('?')[0]);
     assert.ok(handler, `route ${path} is not registered`);
     const response = makeResponse();
-    await handler(makeRequest({ ...(options || {}), url: path }), response);
+    const request = makeRequest({ ...(options || {}), url: path });
+    response.request = request;
+    await handler(request, response);
     return response;
 }
 
@@ -336,6 +355,58 @@ const wrongType = await invoke('/api/comfy-suite/gallery/favorite', {
 });
 assert.equal(wrongType.statusCode, 415);
 console.log('ok - cross-origin / wrong-method / wrong-content-type requests are all refused');
+
+/* ------------------------------------- 11. 请求体上限（流式拒绝 + destroy）---- */
+const big = Buffer.alloc(4 * 1024 * 1024 + 16, 0x61);
+const bigImport = await invoke('/comfyui/workflows/skill/import?id=w1&name=a.png', {
+    method: 'POST',
+    headers: { 'content-type': 'multipart/form-data; boundary=x' },
+    rawBody: big,
+});
+assert.equal(bigImport.statusCode, 413);
+assert.equal(bigImport.request.destroyed, true, 'oversized skill import must destroy the request while streaming');
+
+const bigForm = Buffer.alloc(64 * 1024 + 16, 0x61);
+const bigExport = await invoke('/comfyui/workflows/export', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    rawBody: bigForm,
+});
+assert.equal(bigExport.statusCode, 413);
+assert.equal(bigExport.request.destroyed, true);
+
+const bigControl = Buffer.alloc(64 * 1024 + 16, 0x61);
+const bigLauncher = await invoke('/comfyui-launcher/stop', {
+    method: 'POST',
+    headers: json(),
+    rawBody: bigControl,
+});
+assert.equal(bigLauncher.statusCode, 413);
+assert.equal(bigLauncher.request.destroyed, true);
+console.log('ok - oversized import/export/launcher bodies are refused with 413 and destroy the request');
+
+/* ------------------------------------------- 12. /api/qwen-paint/file 收口 ---- */
+const qwenImage = await invoke('/api/qwen-paint/file?path=' + encodeURIComponent(seaFile));
+assert.equal(qwenImage.statusCode, 200);
+assert.equal(qwenImage.headers['content-type'], 'image/png');
+const qwenText = await invoke('/api/qwen-paint/file?path=' + encodeURIComponent(join(outDir, '.qwen-paint-memory.jsonl')));
+assert.equal(qwenText.statusCode, 403, 'non-image files inside outputDir must be refused');
+const outsideImage = join(home, 'secret.png');
+await writeFile(outsideImage, png(4, 4));
+const qwenOutside = await invoke('/api/qwen-paint/file?path=' + encodeURIComponent(outsideImage));
+assert.equal(qwenOutside.statusCode, 403, 'files outside outputDir must be refused');
+console.log('ok - /api/qwen-paint/file serves only images inside outputDir with the right content-type');
+
+/* ------------------------------------------- 13. 删除根只来自显式配置 ---- */
+assert.deepEqual(resolveOutputDirs('', []), [], 'no configured roots -> nothing may be deleted');
+const allowedRoots = resolveOutputDirs(workflowDir, []);
+assert.ok(allowedRoots.some((entry) => entry.replace(/\\/g, '/').toLowerCase() === workflowDir.replace(/\\/g, '/').toLowerCase()));
+const victim = join(home, 'victim.png');
+await writeFile(victim, png(8, 8));
+const ignored = await deleteOutputFile([workflowDir], { filename: 'victim.png', subfolder: '..', type: 'output' });
+assert.equal(ignored, 'skipped');
+assert.ok((await stat(victim)).isFile(), 'a traversal ref must not delete files outside the allowed root');
+console.log('ok - asset deletion roots come only from configured outputDir/comfyuiDirs and reject traversal');
 
 console.log('OK gallery route integration test passed');
 process.exit(0);

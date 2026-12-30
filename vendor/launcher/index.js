@@ -750,10 +750,22 @@ function sendJson(response, statusCode, body) {
     response.end(JSON.stringify(body));
 }
 
-async function readBody(request) {
+const MAX_CONTROL_BODY_BYTES = 64 * 1024;
+async function readBody(request, maxBytes = MAX_CONTROL_BODY_BYTES) {
     const chunks = [];
-    for await (const chunk of request)
-        chunks.push(chunk);
+    let total = 0;
+    for await (const chunk of request) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buffer.byteLength;
+        if (total > maxBytes) {
+            const error = new Error(`request body exceeds ${maxBytes} bytes`);
+            error.code = 'E_TOO_LARGE';
+            error.status = 413;
+            request.destroy();
+            throw error;
+        }
+        chunks.push(buffer);
+    }
     const text = Buffer.concat(chunks).toString('utf8');
     if (text === '')
         return {};
@@ -781,29 +793,20 @@ function mountRoutes(webCtx, runtime) {
     if (webServer === undefined)
         return () => { };
     const disposers = [];
-    /** DSH 路由准入：Host/Origin fence + 浏览器认证；服务缺失时降级放行。 */
-    const rejected = (request, response) => {
-        const connection = webCtx.get?.('connection') ?? webCtx.connection;
-        const rejection = connection?.requestRejection?.(request);
-        if (rejection === undefined)
-            return false;
-        response.statusCode = rejection;
-        response.end();
-        return true;
-    };
-
     const register = (path, handler) => {
         disposers.push(webServer.register({
             kind: 'exact',
             path,
+            // DSH 0.4.1: webServer enforces Host/Origin fence + browser auth
+            // according to this policy before invoking the handler.
+            auth: 'required',
             handler: async (request, response) => {
-                if (rejected(request, response))
-                    return;
                 try {
                     await handler(request, response);
                 }
                 catch (error) {
-                    sendJson(response, 500, { ok: false, error: errorMessage(error) });
+                    const status = typeof error?.status === 'number' ? error.status : 500;
+                    sendJson(response, status, { ok: false, error: errorMessage(error) });
                 }
             },
         }));

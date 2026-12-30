@@ -11,7 +11,8 @@ import {
     guessContentType,
     hasMedia,
 } from './vendor/comfyui/lib/comfyui.js';
-import { renderWorkflowList, workflowFolders } from './vendor/comfyui/lib/tools.js';
+import { renderWorkflowList, workflowFolders, validateUploadSource, UPLOAD_MIME_BY_EXT } from './vendor/comfyui/lib/tools.js';
+import { join } from 'node:path';
 
 const cases = [];
 async function check(name, fn) {
@@ -200,6 +201,21 @@ await check('renderWorkflowList: filter 命中时不再报「全库 224 个」�
     assert.match(text, /steps\(步数，默认 25\)/);
     // prompt 角色参数不打印默认值（避免被照抄重跑）
     assert.match(text, /prompt\(提示词\)/);
+});
+
+await check('validateUploadSource: 只允许媒体扩展名且必须在允许的根目录内', () => {
+    assert.equal(UPLOAD_MIME_BY_EXT['.png'], 'image/png');
+    assert.throws(() => validateUploadSource('', {}), /path .* required/);
+    assert.throws(() => validateUploadSource('C:/Windows/System32/config/SAM', {}), /只允许上传图片\/视频\/音频/);
+    // 处于允许根（cwd）但扩展名不是媒体：仍然拒绝
+    assert.throws(() => validateUploadSource(join(process.cwd(), '.env'), {}), /只允许上传图片\/视频\/音频/);
+    const ok = validateUploadSource(join(process.cwd(), 'tmp-sample.png'), {});
+    assert.equal(ok.contentType, 'image/png');
+    // 根目录外（另一个盘的系统目录）即使扩展名是图片也拒绝
+    assert.throws(() => validateUploadSource('C:/Windows/Web/Wallpaper/Windows/img0.jpg', {}), /不在允许的根目录内/);
+    // uploadRoots 显式加根后放行
+    const allowed = validateUploadSource('C:/Windows/Web/Wallpaper/Windows/img0.jpg', { uploadRoots: ['C:/Windows/Web'] });
+    assert.equal(allowed.contentType, 'image/jpeg');
 });
 
 console.log(`\n${cases.length}/${cases.length} 通过`);

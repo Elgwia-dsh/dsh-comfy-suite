@@ -38,6 +38,8 @@ export const Config = z.object({
     skillsDir: z.string().default('').volatile(),
     /** External base URL for generated media (e.g. http://192.168.1.5:3080). Empty = auto-detect the browser's request host, then http://127.0.0.1:<webServerPort>. */
     mediaHost: z.string().default('').volatile(),
+    /** Extra absolute roots accepted by `comfyui_workflow action: upload` (in addition to home, cwd, outputDir, comfyuiDirs, dataDir). */
+    uploadRoots: z.array(z.string()).default([]).volatile(),
     /** ComfyUI's output directory on this machine, used to delete asset files
      * from the panel. Empty = infer it from the file paths ComfyUI reports;
      * deletion falls back to removing the index record when neither works
@@ -84,6 +86,10 @@ export function resolveConfig(raw, defaultDataDir) {
         maxAssets: num(current(raw.maxAssets), 200),
         skillsDir: str(current(raw.skillsDir), ''),
         mediaHost: str(current(raw.mediaHost), ''),
+        uploadRoots: (() => {
+            const list = current(raw.uploadRoots);
+            return Array.isArray(list) ? list.filter((dir) => typeof dir === 'string' && dir.trim() !== '') : [];
+        })(),
         outputDir: str(current(raw.outputDir), ''),
         comfyuiDirs: Array.isArray(dirs)
             ? dirs.filter((dir) => typeof dir === 'string' && dir.trim() !== '')

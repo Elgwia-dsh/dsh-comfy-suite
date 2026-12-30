@@ -126,7 +126,7 @@
 
 ### 前置条件
 
-- **DSH** `>=0.2.1-rc.5 <0.3.0-0`（`engines.dsh` 会强制校验）
+- **DSH** `^0.4.0-alpha.1`（`engines.dsh` 会强制校验）
 - **Node** `>=22.19`
 - **平台**：Windows（零窗口启动走 `wscript.exe` + VBS；其他平台未验证，`install.sh` 是
   bash，Git Bash / WSL 可用）

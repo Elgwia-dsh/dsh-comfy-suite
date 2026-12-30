@@ -8,6 +8,18 @@
 
 ---
 
+## 1.7.1 — 2026-12-30：安全与边界收口（请求体 / 路由鉴权 / 文件访问 / 上传）
+
+主线：把审计发现的边界问题一次修清 —— 大请求体不再能撑爆宿主内存，路由鉴权改为 DSH 0.4.1 真实生效的 `auth: 'required'`，文件访问与资产删除只认显式配置的根目录；版本号 1.7.1 同步包声明与 README 的 DSH 版本要求。
+
+- **请求体上限**：`/comfyui/workflows/skill/import`（4 MB）、`/comfyui/workflows/export` 的 urlencoded 分支（64 KB）、launcher `/comfyui-launcher/start`、`/stop`（64 KB）改为边读边限，超限立即 413 并 destroy 请求；不再整包读进内存后再判断。
+- **路由鉴权**：修复 `connection.requestRejection` 在 DSH 0.4.1 不存在导致的死守卫；作品库、ComfyUI 路由/媒体代理、launcher、qwen-paint 面板路由统一显式声明 `auth: 'required'`，由 webServer 执行 Host/Origin 围栏与浏览器认证（实测无凭据 401、伪造 Host/跨站 403）。
+- **文件访问**：`/api/qwen-paint/file` 仅允许 png/jpg/jpeg/webp/gif，`realpath` 复核目标仍在 outputDir 内，Content-Type 按扩展名返回；资产删除不再从 ComfyUI 上游 `fullpath` 反推删除根，仅允许配置的 `outputDir` 与 `comfyuiDirs` 下的 output 子目录，越界一律 skipped。
+- **comfyui_workflow upload**：先 `stat` 限大小再读文件；限制图片/视频/音频扩展名，并限制在用户主目录、当前工作目录、配置的 outputDir/comfyuiDirs/dataDir 或新增 `uploadRoots` 内（正常上传不受影响）。
+- **内存守护**：修复 start() 异步阶段被 stop()/热重载打断后仍留下定时器的竞态，卸载后不再继续轮询。
+- **包声明**：`files` 补 `vendor/`（tarball 不再漏掉三份子插件源码）；README 的 DSH 要求更新为 `^0.4.0-alpha.1`。
+- **回归测试**：test-routes 新增三项大请求体 413+destroy、全部路由 `auth: 'required'`、qwen-paint 图片端点拒非图片/目录外、删除根越界拒绝；test-comfyui 新增上传扩展名/根目录策略；test-guard 新增启动中途 stop 无残留定时器。全套 `npm test` 与 `scripts/build-client.mjs --check` 通过。
+
 ## 1.7.0 — 2026-12-14：内存守护 + 生效端点发布
 
 主线：16 GB 的机器上，视频任务把系统内存吃满会让整机卡死/黑屏——此前那些「又崩溃了」多数不是 DSH 崩，

@@ -1,8 +1,9 @@
 import { collectMedia } from './comfyui.js';
 import { refreshParameterMetadata } from './params.js';
 import { SKILL_MAIN, joinFrontmatter } from './skillpack.js';
-import { readFile } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, extname, isAbsolute, relative, resolve } from 'node:path';
 // dsh-comfy-suite: report the registration outcome to the suite's boot receipt
 // so a partially registered tool set is visible from disk. The bridge is part
 // of the suite, which is the only host this vendored copy runs in.
@@ -653,6 +654,79 @@ function objectInfoDefinition(runtime) {
         },
     };
 }
+/** Media extensions accepted by `comfyui_workflow action: upload`. */
+export const UPLOAD_MIME_BY_EXT = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.tif': 'image/tiff',
+    '.tiff': 'image/tiff',
+    '.avif': 'image/avif',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.avi': 'video/x-msvideo',
+    '.m4v': 'video/x-m4v',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.flac': 'audio/flac',
+    '.ogg': 'audio/ogg',
+    '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac',
+    '.opus': 'audio/opus',
+};
+
+/**
+ * Validate a local file for `comfyui_workflow action: upload`.
+ *
+ * Only media files (by extension) inside the user's home, the host working
+ * directory, the configured ComfyUI/output/data directories, or any explicit
+ * `uploadRoots` entries are accepted. This keeps the tool useful for normal
+ * image/video/audio uploads while refusing config/credential files and system
+ * paths that a prompt-injected model could otherwise exfiltrate to ComfyUI.
+ * Size is checked by the caller with `stat` before the file is read.
+ */
+export function validateUploadSource(localPath, config = {}) {
+    const text = typeof localPath === 'string' ? localPath.trim() : '';
+    if (text === '') {
+        throw new Error('comfyui_workflow: path (absolute local file) is required for action: upload');
+    }
+    const absolute = resolve(text);
+    const filename = basename(absolute);
+    const ext = extname(filename).toLowerCase();
+    const contentType = UPLOAD_MIME_BY_EXT[ext];
+    if (contentType === undefined) {
+        throw new Error(`comfyui_workflow: 只允许上传图片/视频/音频（${Object.keys(UPLOAD_MIME_BY_EXT).join(' ')}），拒绝：${absolute}`);
+    }
+    const roots = [];
+    const addRoot = (dir) => {
+        if (typeof dir !== 'string' || dir.trim() === '' || !isAbsolute(dir.trim())) return;
+        const root = resolve(dir.trim());
+        if (!roots.some((entry) => entry.toLowerCase() === root.toLowerCase())) roots.push(root);
+    };
+    addRoot(homedir());
+    addRoot(process.cwd());
+    addRoot(config.outputDir);
+    addRoot(config.dataDir);
+    for (const dir of Array.isArray(config.comfyuiDirs) ? config.comfyuiDirs : []) addRoot(dir);
+    for (const dir of Array.isArray(config.uploadRoots) ? config.uploadRoots : []) addRoot(dir);
+    for (const key of ['DSH_WORKSPACE', 'DSH_WORKDIR', 'DSH_CWD']) {
+        if (typeof process.env[key] === 'string') addRoot(process.env[key]);
+    }
+    const inside = roots.some((root) => {
+        const rel = relative(root, absolute);
+        return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+    });
+    if (!inside) {
+        throw new Error(`comfyui_workflow: 上传路径不在允许的根目录内（${roots.join('；')}）；可用配置 uploadRoots 增加目录。拒绝：${absolute}`);
+    }
+    return { absolute, filename, ext, contentType };
+}
+
 /** List and run saved workflows from the panel-managed library. */
 function workflowDefinition(runtime, ctx) {
     return {
@@ -877,28 +951,19 @@ function workflowDefinition(runtime, ctx) {
                 };
             }
             if (action === 'upload') {
-                const localPath = typeof args.path === 'string' ? args.path.trim() : '';
-                if (localPath === '') {
-                    throw new Error('comfyui_workflow: path (absolute local file) is required for action: upload');
+                const config = runtime.getConfig();
+                const source = validateUploadSource(args.path, config);
+                const info = await stat(source.absolute);
+                if (!info.isFile()) {
+                    throw new Error(`comfyui_workflow: ${source.absolute} 不是文件`);
                 }
-                const bytes = await readFile(localPath);
+                const cap = config.maxMediaBytes;
+                if (info.size > cap) {
+                    throw new Error(`comfyui_workflow: ${source.absolute} is ${info.size} bytes, over maxMediaBytes ${cap}`);
+                }
+                const bytes = await readFile(source.absolute);
                 const size = bytes.byteLength;
-                const cap = runtime.getConfig().maxMediaBytes;
-                if (size > cap) {
-                    throw new Error(`comfyui_workflow: ${localPath} is ${size} bytes, over maxMediaBytes ${cap}`);
-                }
-                const filename = basename(localPath);
-                const ext = extname(filename).toLowerCase();
-                const contentType = ext === '.mp4' ? 'video/mp4'
-                    : ext === '.webm' ? 'video/webm'
-                        : ext === '.wav' ? 'audio/wav'
-                            : ext === '.mp3' ? 'audio/mpeg'
-                                : ext === '.flac' ? 'audio/flac'
-                                    : ext === '.ogg' ? 'audio/ogg'
-                                        : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
-                                            : ext === '.webp' ? 'image/webp'
-                                                : ext === '.gif' ? 'image/gif'
-                                                    : 'image/png';
+                const { filename, contentType } = source;
                 const kind = contentType.startsWith('video') ? 'video' : contentType.startsWith('audio') ? 'audio' : 'image';
                 const uploadClient = runtime.createClient(await runtime.getApiKey());
                 const uploaded = await uploadClient.uploadMedia(new Uint8Array(bytes), filename, contentType);

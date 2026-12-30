@@ -122,6 +122,13 @@ try {
     check('offline still publishes the address', offlineState.baseUrl === 'http://fake-comfyui:1234', offlineState.baseUrl);
     offline.stop();
     globalThis.fetch = offlineFetch;
+
+    // stop() while start() is still awaiting disk/tick must never leave a timer.
+    const racing = new MemoryGuard({ baseUrl: 'http://fake-comfyui:1234', dir: join(dir, 'race'), config: { enabled: false }, log: () => { } });
+    const starting = racing.start();
+    racing.stop();
+    await starting;
+    check('stop during async start leaves no polling timer', racing.timer === null && racing.stopped === true, { timer: racing.timer, stopped: racing.stopped });
 }
 finally {
     globalThis.fetch = realFetch;

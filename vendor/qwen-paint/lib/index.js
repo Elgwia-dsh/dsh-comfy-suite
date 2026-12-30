@@ -4322,19 +4322,9 @@ export function apply(root, rawConfig) {
           })
         }
       }
-      /** DSH 路由准入：Host/Origin fence + 浏览器认证；服务缺失时降级放行。 */
-      const rejected = (request, response) => {
-        const connection = webCtx.get?.('connection') ?? webCtx.connection
-        const rejection = connection?.requestRejection?.(request)
-        if (rejection === undefined) return false
-        response.statusCode = rejection
-        response.end()
-        return true
-      }
-      const reg = (spec) => webCtx.webServer.register({ ...spec, handler: (request, response) => {
-        if (rejected(request, response)) return
-        return spec.handler(request, response)
-      } })
+      // DSH 0.4.1: webServer enforces Host/Origin fence + browser auth according
+      // to the route's `auth` policy before invoking the handler.
+      const reg = (spec) => webCtx.webServer.register({ ...spec, auth: 'required' })
       try {
         webCtx.effect(() => {
           const disposers = [
@@ -4556,6 +4546,13 @@ export function apply(root, rawConfig) {
           //   弹窗里用 `api/file?path=` 看结果图，大概率是裂图（"图片无法预览"）。
           // ✓ 正解：插件自己吐字节 —— 只服务 **outputDir 之内**的文件（路径包含检查），
           //   不依赖登记，也绕开了内核那道门。
+          const IMAGE_MIME_BY_EXT = {
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+          }
           const fileBytesHandler = async (req, res) => {
             if (req.method !== 'GET' && req.method !== 'HEAD') {
               respondJson(res, { ok: false, reason: 'GET only' }, 405); return
@@ -4567,15 +4564,21 @@ export function apply(root, rawConfig) {
               const u = new URL(req.url, 'http://127.0.0.1')
               const raw = String(u.searchParams.get('path') ?? '')
               if (raw === '') { respondJson(res, { ok: false, reason: 'path required' }, 400); return }
-              const base = path.resolve(cfg.outputDir)
               const full = path.resolve(raw)
-              // 路径包含检查：`..` 之类的穿越在这里被挡掉（解析后必须仍落在 outputDir 内）
-              if (full !== base && !full.startsWith(base + path.sep)) {
+              const mime = IMAGE_MIME_BY_EXT[path.extname(full).toLowerCase()]
+              if (mime === undefined) {
+                respondJson(res, { ok: false, reason: '只能读取图片文件（png/jpg/jpeg/webp/gif）' }, 403); return
+              }
+              // 路径包含检查（realpath 复核）：`..` 与指向外部的 symlink/junction
+              // 在解析真实路径后必须仍落在 outputDir 内，且只服务图片。
+              const baseReal = await fsp.realpath(path.resolve(cfg.outputDir))
+              const fullReal = await fsp.realpath(full)
+              if (fullReal !== baseReal && !fullReal.startsWith(baseReal + path.sep)) {
                 respondJson(res, { ok: false, reason: 'path 必须在出图目录内' }, 403); return
               }
-              const bytes = await fsp.readFile(full)
+              const bytes = await fsp.readFile(fullReal)
               res.writeHead(200, {
-                'content-type': 'image/png',
+                'content-type': mime,
                 'content-length': bytes.length,
                 'cache-control': 'no-store',
               })

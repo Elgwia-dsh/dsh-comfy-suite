@@ -56,58 +56,57 @@ function healAssetUrls(assets) {
     }));
 }
 /**
- * Where ComfyUI writes its outputs on this machine.
+ * Directories this machine may delete generated files from.
  *
- * ComfyUI has no API that deletes an output file (its own asset routes only
- * soft-delete a database row and keep the content), so removing a generated
- * file means touching the filesystem directly. The configured `outputDir`
- * wins; otherwise it is inferred from the absolute path some nodes report
- * with their results (`fullpath`), by stripping the subfolder/filename tail
- * the record already carries. When neither is available — a ComfyUI on
- * another host, for instance — deletion degrades to dropping the index
- * record and says so.
+ * Only explicit configuration counts: `comfyui.outputDir` and the `output`
+ * subdirectory of each configured `comfyuiDirs` entry. A path reported by
+ * ComfyUI (`fullpath` in /history outputs) is never used to derive a
+ * deletion root — a remote or compromised server could otherwise name any
+ * local file and have the panel's delete action unlink it.
  */
-function resolveOutputDir(configured, assets) {
-    if (configured !== '' && isAbsolute(configured))
-        return resolve(configured);
-    for (const asset of assets) {
-        for (const item of asset.media) {
-            const full = item.fullpath;
-            if (typeof full !== 'string' || full === '' || item.filename === '')
-                continue;
-            const tail = item.subfolder !== '' ? `${item.subfolder}/${item.filename}` : item.filename;
-            const normalized = full.replace(/\\/g, '/');
-            if (!normalized.endsWith(tail))
-                continue;
-            const root = normalized.slice(0, normalized.length - tail.length).replace(/[/]+$/, '');
-            if (root !== '')
-                return resolve(root);
+export function resolveOutputDirs(configured, comfyuiDirs) {
+    const roots = [];
+    const add = (dir) => {
+        const resolved = resolve(dir);
+        if (!roots.some((entry) => entry.toLowerCase() === resolved.toLowerCase()))
+            roots.push(resolved);
+    };
+    const out = typeof configured === 'string' ? configured.trim() : '';
+    if (out !== '' && isAbsolute(out))
+        add(out);
+    if (Array.isArray(comfyuiDirs)) {
+        for (const dir of comfyuiDirs) {
+            if (typeof dir === 'string' && dir.trim() !== '' && isAbsolute(dir.trim()))
+                add(join(dir.trim(), 'output'));
         }
     }
-    return undefined;
+    return roots;
 }
-/** Delete one generated file under the output directory. Returns 'deleted',
+/** Delete one generated file under an allowed output root. Returns 'deleted',
  * 'missing' (already gone — the record still goes), or 'skipped' when the
- * reference does not resolve inside the output directory. */
-async function deleteOutputFile(outputDir, ref) {
+ * reference does not resolve inside any allowed root. */
+export async function deleteOutputFile(roots, ref) {
     // 'temp' and 'input' live in sibling directories that this mapping does not
     // cover; only outputs are ours to remove.
     if (ref.filename === '' || (ref.type !== '' && ref.type !== 'output'))
         return 'skipped';
-    const target = resolve(join(outputDir, ref.subfolder, ref.filename));
-    // Path-traversal guard: a crafted subfolder/filename must not reach outside.
-    const rel = relative(outputDir, target);
-    if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || rel.split(sep).includes('..'))
-        return 'skipped';
-    try {
-        await unlink(target);
-        return 'deleted';
+    for (const root of roots) {
+        const target = resolve(join(root, ref.subfolder, ref.filename));
+        // Path-traversal guard: a crafted subfolder/filename must not reach outside.
+        const rel = relative(root, target);
+        if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || rel.split(sep).includes('..'))
+            continue;
+        try {
+            await unlink(target);
+            return 'deleted';
+        }
+        catch (error) {
+            if (error.code === 'ENOENT')
+                return 'missing';
+            throw error;
+        }
     }
-    catch (error) {
-        if (error.code === 'ENOENT')
-            return 'missing';
-        throw error;
-    }
+    return 'skipped';
 }
 const VIDEO_EXT = /\.(mp4|webm|mov|mkv|avi|m4v)$/i;
 const AUDIO_EXT = /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i;
@@ -211,6 +210,8 @@ async function readSameOriginPost(request, response) {
 }
 /** A JSON control request is small; a 413 here means a client bug or abuse. */
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+/** `/workflows/export` hidden-form body: a short list of workflow ids. */
+const MAX_EXPORT_FORM_BYTES = 64 * 1024;
 /**
  * Read a binary request body with an explicit cap, answering 413 itself when
  * the sender exceeds it. Returns undefined when a response has been sent.
@@ -234,21 +235,14 @@ export function mountComfyUIRoutes(ctx, runtime) {
         return undefined;
     // Record the browser's request origin on every route so media URLs can use
     // the address the browser actually reached (loopback, LAN IP, or domain).
-    /** DSH 路由准入：Host/Origin fence + 浏览器认证；服务缺失时降级放行。 */
-    const rejected = (request, response) => {
-        const connection = ctx.get?.('connection') ?? ctx.connection;
-        const rejection = connection?.requestRejection?.(request);
-        if (rejection === undefined)
-            return false;
-        response.statusCode = rejection;
-        response.end();
-        return true;
-    };
+    // DSH 0.4.1: webServer enforces Host/Origin fence + browser auth according
+    // to the route's `auth` policy before the handler is invoked. The old
+    // `connection.requestRejection` helper does not exist in 0.4.1 and was a
+    // silent no-op, so every route now declares `auth: 'required'` explicitly.
+    const register = (spec) => webServer.register({ ...spec, auth: 'required' });
 
     const withHint = (handler) => {
         return (request, response) => {
-            if (rejected(request, response))
-                return undefined;
             runtime.hostHint.record(request);
             return handler(request, response);
         };
@@ -258,14 +252,14 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // fires on every page load, so the host hint learns the origin the browser
     // is actually using (e.g. http://100.97.190.89:3080) before any generation
     // — without relying on the panel being opened or media being loaded.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/ping',
         handler: withHint(async (_request, response) => {
             sendJson(response, 200, { ok: true });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/config',
         handler: withHint(async (request, response) => {
@@ -295,7 +289,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 405, { error: 'method not allowed' });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/test',
         handler: withHint(async (request, response) => {
@@ -341,7 +335,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows',
         handler: withHint(async (request, response) => {
@@ -375,7 +369,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 405, { error: 'method not allowed' });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/recognize',
         handler: withHint(async (request, response) => {
@@ -403,7 +397,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { ok: true, parameters });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/input-options',
         handler: withHint(async (request, response) => {
@@ -437,7 +431,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { ok: true, options: options ?? [], child, upload, number });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/refresh-params',
         handler: withHint(async (request, response) => {
@@ -494,7 +488,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { ok: true, parameters, changed });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/loadarea',
         handler: withHint(async (request, response) => {
@@ -598,7 +592,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/current-image',
         handler: withHint(async (request, response) => {
@@ -693,7 +687,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/upload',
         handler: withHint(async (request, response) => {
@@ -722,7 +716,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/media-size',
         handler: withHint(async (request, response) => {
@@ -744,7 +738,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { ok: true });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/media-lookup',
         handler: withHint(async (request, response) => {
@@ -769,7 +763,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/media-hash',
         handler: withHint(async (request, response) => {
@@ -794,7 +788,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // single file's text when `path` is given) and one action-style POST for
     // every mutation. Paths from the browser are untrusted and re-validated
     // inside the pack store, which is also where the containment check lives.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/skill',
         handler: withHint(async (request, response) => {
@@ -914,7 +908,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // name in the query, so images and scripts arrive byte-exact without a
     // multipart parser. The destination bucket comes from the extension unless
     // the panel names one; the caps live in the pack store, not here.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/skill/import',
         handler: withHint(async (request, response) => {
@@ -935,15 +929,22 @@ export function mountComfyUIRoutes(ctx, runtime) {
                 return;
             }
             try {
-                const raw = await readRawBody(request);
+                // Enforce the cap while streaming: readRawBody destroys the request
+                // and throws E_TOO_LARGE as soon as the budget is exceeded, so an
+                // oversized upload never buffers in the host heap.
+                let raw;
+                try {
+                    raw = await readRawBody(request, MAX_ASSET_BYTES);
+                }
+                catch (error) {
+                    if (error?.code === 'E_TOO_LARGE') {
+                        sendJson(response, 413, { ok: false, error: `单个文件不能超过 ${Math.floor(MAX_ASSET_BYTES / 1024 / 1024)} MB` });
+                        return;
+                    }
+                    throw error;
+                }
                 if (raw.length === 0) {
                     sendJson(response, 200, { ok: false, error: '文件为空' });
-                    return;
-                }
-                // Cheap upper bound before the store's per-bucket check, so an oversized
-                // upload is rejected on the size it actually has.
-                if (raw.length > MAX_ASSET_BYTES) {
-                    sendJson(response, 200, { ok: false, error: `单个文件不能超过 ${Math.floor(MAX_ASSET_BYTES / 1024 / 1024)} MB` });
                     return;
                 }
                 const result = await runtime.skillPacks.importFile(id, name, raw, bucket);
@@ -963,7 +964,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // must be same-origin. It acts on the machine running DSH, which is not the
     // user's machine when the panel is open from another host — the panel says so
     // and shows the path either way.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/skill/reveal',
         handler: withHint(async (request, response) => {
@@ -1002,7 +1003,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
         }),
     }));
     // Serves one pack file verbatim so the panel can preview an imported image.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/skill/raw',
         handler: withHint(async (request, response) => {
@@ -1037,7 +1038,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
                 response.end(file.value.bytes);
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/delete',
         handler: withHint(async (request, response) => {
@@ -1080,7 +1081,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // panel reads it right after submitting and reports what was ACTUALLY
     // packaged, not what the checkboxes believed.
     let lastExport = null;
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/export/last',
         handler: withHint(async (request, response) => {
@@ -1091,7 +1092,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { last: lastExport });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/export',
         handler: withHint(async (request, response) => {
@@ -1106,7 +1107,16 @@ export function mountComfyUIRoutes(ctx, runtime) {
                     sendJson(response, 403, { error: 'forbidden: same-origin requests only' });
                     return;
                 }
-                const raw = await readRawBody(request);
+                // The hidden-form export only carries a handful of ids; cap the
+                // body while streaming so a huge urlencoded POST cannot exhaust memory.
+                let raw;
+                try {
+                    raw = await readRawBody(request, MAX_EXPORT_FORM_BYTES);
+                }
+                catch (error) {
+                    sendJson(response, error?.code === 'E_TOO_LARGE' ? 413 : 400, { error: errorMessage(error) });
+                    return;
+                }
                 ids = [...new URLSearchParams(raw.toString('utf8')).getAll('ids')];
             }
             else {
@@ -1146,7 +1156,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // renamed files on one setup (skills "sometimes missing" was those files).
     // Exact routes above win for `/export` and `/export/last`; this prefix only
     // sees `/export/<filename>`.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'prefix',
         path: '/comfyui/workflows/export',
         handler: withHint(async (request, response) => {
@@ -1183,7 +1193,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
     // same bytes the client still holds and writes the selection. Selection
     // travels by manifest index (stable, because the same bytes are parsed
     // again), which avoids URL-encoding arbitrary package ids.
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/import/analyze',
         handler: withHint(async (request, response) => {
@@ -1207,7 +1217,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, result);
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/import/apply',
         handler: withHint(async (request, response) => {
@@ -1240,7 +1250,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/workflows/run',
         handler: withHint(async (request, response) => {
@@ -1279,7 +1289,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/comfy-workflows',
         handler: withHint(async (request, response) => {
@@ -1308,7 +1318,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/comfy-workflows/analyze',
         handler: withHint(async (request, response) => {
@@ -1331,7 +1341,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/comfy-workflows/extract',
         handler: withHint(async (request, response) => {
@@ -1363,7 +1373,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/assets',
         handler: withHint(async (request, response) => {
@@ -1377,7 +1387,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             sendJson(response, 200, { ok: true, assets: healAssetUrls(await runtime.listAssets()) });
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/assets/delete',
         handler: withHint(async (request, response) => {
@@ -1396,8 +1406,8 @@ export function mountComfyUIRoutes(ctx, runtime) {
             try {
                 // Resolve the output directory from the index *before* the record is
                 // removed: the path hint may live on the very record being deleted.
-                const assets = await runtime.listAssets();
-                const outputDir = resolveOutputDir(runtime.getConfig().outputDir, assets);
+                const config = runtime.getConfig();
+                const outputDirs = resolveOutputDirs(config.outputDir, config.comfyuiDirs);
                 const removed = await runtime.deleteAsset(promptId);
                 if (removed === undefined) {
                     sendJson(response, 404, { error: `asset ${promptId} not found` });
@@ -1407,10 +1417,10 @@ export function mountComfyUIRoutes(ctx, runtime) {
                 let missing = 0;
                 let skipped = 0;
                 const failures = [];
-                if (outputDir !== undefined) {
+                if (outputDirs.length > 0) {
                     for (const item of removed.media) {
                         try {
-                            const result = await deleteOutputFile(outputDir, { filename: item.filename, subfolder: item.subfolder, type: item.type });
+                            const result = await deleteOutputFile(outputDirs, { filename: item.filename, subfolder: item.subfolder, type: item.type });
                             if (result === 'deleted')
                                 deleted += 1;
                             else if (result === 'missing')
@@ -1434,7 +1444,8 @@ export function mountComfyUIRoutes(ctx, runtime) {
                     deleted,
                     missing,
                     skipped,
-                    outputDir: outputDir ?? null,
+                    outputDir: outputDirs[0] ?? null,
+                    outputDirs,
                     failures,
                 });
             }
@@ -1443,7 +1454,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/live',
         handler: withHint(async (request, response) => {
@@ -1462,7 +1473,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/queue',
         handler: withHint(async (request, response) => {
@@ -1497,7 +1508,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/jobs',
         handler: withHint(async (request, response) => {
@@ -1567,7 +1578,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/jobs/media',
         handler: withHint(async (request, response) => {
@@ -1611,7 +1622,7 @@ export function mountComfyUIRoutes(ctx, runtime) {
             }
         }),
     }));
-    disposers.push(webServer.register({
+    disposers.push(register({
         kind: 'exact',
         path: '/comfyui/jobs/actions',
         handler: withHint(async (request, response) => {
